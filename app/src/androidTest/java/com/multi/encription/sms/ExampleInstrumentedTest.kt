@@ -19,6 +19,6 @@ class ExampleInstrumentedTest {
     fun useAppContext() {
         // Context of the app under test.
         val appContext = InstrumentationRegistry.getInstrumentation().targetContext
-        assertEquals("com.multi.encription.sms", appContext.packageName)
+        assertEquals("com.freeotp.gateway", appContext.packageName)
     }
 }

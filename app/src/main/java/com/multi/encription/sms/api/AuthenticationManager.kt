@@ -3,13 +3,11 @@ package com.multi.encription.sms.api
 import android.content.Context
 import android.util.Log
 import com.multi.encription.sms.utils.ConfigManager
-import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.atomic.AtomicInteger
+import java.security.MessageDigest
 
 class AuthenticationManager(context: Context) {
     
     private val configManager = ConfigManager(context)
-    private val rateLimitMap = ConcurrentHashMap<String, RateLimitInfo>()
     
     companion object {
         private const val TAG = "AuthenticationManager"
@@ -18,23 +16,15 @@ class AuthenticationManager(context: Context) {
         private const val BEARER_PREFIX = "Bearer "
     }
     
-    data class RateLimitInfo(
-        val minuteCount: AtomicInteger = AtomicInteger(0),
-        val hourCount: AtomicInteger = AtomicInteger(0),
-        var lastMinuteReset: Long = System.currentTimeMillis(),
-        var lastHourReset: Long = System.currentTimeMillis()
-    )
-    
     data class AuthResult(
         val isAuthenticated: Boolean,
-        val errorMessage: String? = null,
-        val rateLimited: Boolean = false
+        val errorMessage: String? = null
     )
     
-    fun authenticate(headers: Map<String, String>, params: Map<String, String>? = null): AuthResult {
+    fun authenticate(headers: Map<String, String>): AuthResult {
         try {
-            // Extract API key from headers or query parameters
-            val apiKey = extractApiKey(headers, params)
+            // Credentials in URLs can leak through logs, browser history and referrers.
+            val apiKey = extractApiKey(headers)
             if (apiKey.isNullOrBlank()) {
                 return AuthResult(false, "Missing API key")
             }
@@ -44,131 +34,29 @@ class AuthenticationManager(context: Context) {
                 return AuthResult(false, "Invalid API key")
             }
             
-            // Check rate limits
-            if (configManager.isRateLimitEnabled) {
-                val rateLimitResult = checkRateLimit(apiKey)
-                if (!rateLimitResult.isAuthenticated) {
-                    return rateLimitResult
-                }
-            }
-            
-            Log.d(TAG, "Authentication successful for API key: ${apiKey.take(10)}...")
             return AuthResult(true)
             
         } catch (e: Exception) {
             Log.e(TAG, "Authentication error", e)
-            return AuthResult(false, "Authentication error: ${e.message}")
+            return AuthResult(false, "Authentication failed")
         }
     }
     
-    fun extractApiKey(headers: Map<String, String>, params: Map<String, String>? = null): String? {
-        // Try X-API-Key header first
-        headers[HEADER_API_KEY]?.takeIf { it.isNotBlank() }?.let { return it.trim() }
-        headers["x-api-key"]?.takeIf { it.isNotBlank() }?.let { return it.trim() }
-        
-        // Try Authorization header
-        headers[HEADER_AUTHORIZATION]?.takeIf { it.isNotBlank() }?.let { authHeader ->
-            return if (authHeader.startsWith(BEARER_PREFIX, ignoreCase = true)) {
-                authHeader.substring(BEARER_PREFIX.length).trim()
-            } else {
-                authHeader.trim()
-            }
-        }
-        
-        // Try case-insensitive header search
-        headers.entries.forEach { (key, value) ->
-            if (value.isNotBlank()) {
-                when (key.lowercase()) {
-                    "x-api-key" -> return value.trim()
-                    "authorization" -> {
-                        return if (value.lowercase().startsWith("bearer ")) {
-                            value.substring(7).trim()
-                        } else {
-                            value.trim()
-                        }
-                    }
-                }
-            }
-        }
+    fun extractApiKey(headers: Map<String, String>): String? {
+        val apiKey = headers.entries.firstOrNull { it.key.equals(HEADER_API_KEY, ignoreCase = true) }
+            ?.value?.trim()?.takeIf { it.isNotEmpty() }
+        if (apiKey != null) return apiKey.takeIf { it.length <= 256 }
 
-        // Try query parameters (?api_key=... or ?apiKey=... or ?key=...)
-        params?.get("api_key")?.takeIf { it.isNotBlank() }?.let { return it.trim() }
-        params?.get("apiKey")?.takeIf { it.isNotBlank() }?.let { return it.trim() }
-        params?.get("key")?.takeIf { it.isNotBlank() }?.let { return it.trim() }
-        
-        return null
+        val authorization = headers.entries.firstOrNull { it.key.equals(HEADER_AUTHORIZATION, ignoreCase = true) }
+            ?.value?.trim() ?: return null
+        if (!authorization.startsWith(BEARER_PREFIX, ignoreCase = true)) return null
+        return authorization.substring(BEARER_PREFIX.length).trim().takeIf { it.isNotEmpty() && it.length <= 256 }
     }
     
     private fun isValidApiKey(apiKey: String): Boolean {
         val validApiKey = configManager.apiKey
-        return apiKey == validApiKey
+        if (apiKey.length !in 32..256 || validApiKey.length !in 32..256) return false
+        return MessageDigest.isEqual(apiKey.toByteArray(Charsets.UTF_8), validApiKey.toByteArray(Charsets.UTF_8))
     }
     
-    private fun checkRateLimit(apiKey: String): AuthResult {
-        val now = System.currentTimeMillis()
-        val rateLimitInfo = rateLimitMap.getOrPut(apiKey) { RateLimitInfo() }
-        
-        synchronized(rateLimitInfo) {
-            // Reset minute counter if needed
-            if (now - rateLimitInfo.lastMinuteReset >= 60_000) {
-                rateLimitInfo.minuteCount.set(0)
-                rateLimitInfo.lastMinuteReset = now
-            }
-            
-            // Reset hour counter if needed
-            if (now - rateLimitInfo.lastHourReset >= 3_600_000) {
-                rateLimitInfo.hourCount.set(0)
-                rateLimitInfo.lastHourReset = now
-            }
-            
-            // Check minute limit
-            val currentMinuteCount = rateLimitInfo.minuteCount.get()
-            if (currentMinuteCount >= configManager.rateLimitPerMinute) {
-                return AuthResult(
-                    false,
-                    "Rate limit exceeded: ${configManager.rateLimitPerMinute} requests per minute",
-                    true
-                )
-            }
-            
-            // Check hour limit
-            val currentHourCount = rateLimitInfo.hourCount.get()
-            if (currentHourCount >= configManager.rateLimitPerHour) {
-                return AuthResult(
-                    false,
-                    "Rate limit exceeded: ${configManager.rateLimitPerHour} requests per hour",
-                    true
-                )
-            }
-            
-            // Increment counters
-            rateLimitInfo.minuteCount.incrementAndGet()
-            rateLimitInfo.hourCount.incrementAndGet()
-            
-            return AuthResult(true)
-        }
-    }
-    
-    fun getRateLimitStatus(apiKey: String): Map<String, Any> {
-        val rateLimitInfo = rateLimitMap[apiKey] ?: return mapOf(
-            "minute_count" to 0,
-            "hour_count" to 0,
-            "minute_limit" to configManager.rateLimitPerMinute,
-            "hour_limit" to configManager.rateLimitPerHour
-        )
-        
-        return mapOf(
-            "minute_count" to rateLimitInfo.minuteCount.get(),
-            "hour_count" to rateLimitInfo.hourCount.get(),
-            "minute_limit" to configManager.rateLimitPerMinute,
-            "hour_limit" to configManager.rateLimitPerHour,
-            "minute_reset_time" to rateLimitInfo.lastMinuteReset + 60_000,
-            "hour_reset_time" to rateLimitInfo.lastHourReset + 3_600_000
-        )
-    }
-    
-    fun clearRateLimits() {
-        rateLimitMap.clear()
-        Log.d(TAG, "Rate limits cleared")
-    }
 }

@@ -77,10 +77,10 @@ data class SmsStatusResponse(
 
 data class ApiInfoResponse(
     @SerializedName("app_name")
-    val appName: String = "SMS Gateway",
+    val appName: String = "Free OTP Gateway",
     
     @SerializedName("version")
-    val version: String = "1.0.0",
+    val version: String = com.multi.encription.sms.BuildConfig.VERSION_NAME,
     
     @SerializedName("status")
     val status: String = "active",

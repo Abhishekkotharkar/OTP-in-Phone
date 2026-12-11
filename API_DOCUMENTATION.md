@@ -2,7 +2,7 @@
 
 ## Overview
 
-The SMS Gateway API allows you to send SMS messages through an Android device's cellular connection. The API provides RESTful endpoints for sending individual and bulk SMS messages, checking delivery status, and managing SMS history.
+The SMS Gateway API sends messages through an Android device's cellular connection and provides endpoints for sending individual and bulk messages, checking delivery status, and retrieving history. For authentication OTPs, generate and verify codes in your own backend; this gateway only delivers the SMS. See [BACKEND_OTP_INTEGRATION.md](BACKEND_OTP_INTEGRATION.md).
 
 ## Base URL
 

@@ -25,9 +25,12 @@ class SmsGatewayService : Service() {
     private var wifiLock: WifiManager.WifiLock? = null
     private lateinit var configManager: ConfigManager
     private lateinit var database: SmsDatabase
+    private var cleanupJob: Job? = null
+    private var listeningPort: Int? = null
     private val serviceScope = CoroutineScope(Dispatchers.Main + SupervisorJob())
     
     companion object {
+        val running = androidx.lifecycle.MutableLiveData(false)
         private const val TAG = "SmsGatewayService"
         private const val NOTIFICATION_ID = 1001
         private const val CHANNEL_ID = "sms_gateway_channel"
@@ -52,7 +55,6 @@ class SmsGatewayService : Service() {
         configManager = ConfigManager(this)
         database = SmsDatabase.getDatabase(this)
         
-        acquireLocks()
         createNotificationChannel()
         Log.d(TAG, "SMS Gateway Service created")
     }
@@ -60,15 +62,20 @@ class SmsGatewayService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         Log.d(TAG, "SMS Gateway Service starting")
         
-        if (configManager.isServerEnabled) {
-            startApiServer()
+        startForeground(NOTIFICATION_ID, createNotification("Starting gateway"))
+        if (!configManager.isServerEnabled || !com.multi.encription.sms.utils.PermissionHelper.hasSmsPermissions(this)) {
+            stopSelf()
+            return START_NOT_STICKY
         }
-        
-        startForeground(NOTIFICATION_ID, createNotification())
-        
-        // Start cleanup task
+        if (apiServer != null && listeningPort != configManager.serverPort) stopApiServer()
+        startApiServer()
+        if (apiServer?.isAlive != true) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+        if (wakeLock?.isHeld != true) acquireLocks()
         startCleanupTask()
-        
+
         return START_STICKY
     }
     
@@ -86,12 +93,15 @@ class SmsGatewayService : Service() {
         try {
             if (apiServer?.isAlive == true) {
                 Log.d(TAG, "API Server already running")
+                updateNotification("API Server running on port ${configManager.serverPort}")
                 return
             }
             
             apiServer = SmsApiServer(this, configManager.serverPort)
             val started = apiServer?.startServer() ?: false
             
+            running.value = started
+            listeningPort = if (started) configManager.serverPort else null
             if (started) {
                 Log.i(TAG, "API Server started successfully on port ${configManager.serverPort}")
                 updateNotification("API Server running on port ${configManager.serverPort}")
@@ -104,6 +114,7 @@ class SmsGatewayService : Service() {
             }
             
         } catch (e: Exception) {
+            running.value = false
             Log.e(TAG, "Error starting API Server", e)
             updateNotification("Error starting API Server: ${e.message}")
         }
@@ -113,8 +124,10 @@ class SmsGatewayService : Service() {
         try {
             apiServer?.stopServer()
             apiServer = null
+            listeningPort = null
+            running.value = false
             Log.i(TAG, "API Server stopped")
-            updateNotification("API Server stopped")
+
         } catch (e: Exception) {
             Log.e(TAG, "Error stopping API Server", e)
         }
@@ -125,7 +138,7 @@ class SmsGatewayService : Service() {
             val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
             wakeLock = powerManager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "SmsGateway::WakeLock").apply {
                 setReferenceCounted(false)
-                acquire(24 * 60 * 60 * 1000L)
+                acquire() // Held only while the user-enabled foreground gateway is running.
             }
             val wifiManager = applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager
             wifiLock = wifiManager.createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "SmsGateway::WifiLock").apply {
@@ -178,19 +191,15 @@ class SmsGatewayService : Service() {
     }
     
     private fun startCleanupTask() {
-        if (!configManager.isAutoDeleteOldSmsEnabled) {
+        if (cleanupJob?.isActive == true || !configManager.isAutoDeleteOldSmsEnabled) {
             return
         }
         
-        serviceScope.launch {
+        cleanupJob = serviceScope.launch {
             while (isActive) {
                 try {
                     val cutoffTime = System.currentTimeMillis() - (configManager.autoDeleteDays * 24 * 60 * 60 * 1000L)
-                    val deletedCount = database.smsDao().run {
-                        val oldSmsCount = getSmsCountSince(cutoffTime)
-                        deleteOldSms(cutoffTime)
-                        oldSmsCount
-                    }
+                    val deletedCount = database.smsDao().deleteOldSms(cutoffTime)
                     
                     if (deletedCount > 0) {
                         Log.d(TAG, "Cleaned up $deletedCount old SMS records")

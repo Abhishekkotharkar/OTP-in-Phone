@@ -6,8 +6,8 @@ import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 
 @Database(
-    entities = [SmsEntity::class],
-    version = 1,
+    entities = [SmsEntity::class, SmsPartEvent::class],
+    version = 2,
     exportSchema = false
 )
 @TypeConverters(Converters::class)
@@ -16,6 +16,15 @@ abstract class SmsDatabase : RoomDatabase() {
     abstract fun smsDao(): SmsDao
     
     companion object {
+        val MIGRATION_1_2 = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE sms_history ADD COLUMN partCount INTEGER NOT NULL DEFAULT 1")
+                db.execSQL("UPDATE sms_history SET apiKey = NULL")
+                db.execSQL("CREATE TABLE IF NOT EXISTS sms_part_events (smsId INTEGER NOT NULL, partIndex INTEGER NOT NULL, kind TEXT NOT NULL, succeeded INTEGER NOT NULL, PRIMARY KEY(smsId, partIndex, kind), FOREIGN KEY(smsId) REFERENCES sms_history(id) ON UPDATE NO ACTION ON DELETE CASCADE)")
+                db.execSQL("CREATE INDEX IF NOT EXISTS index_sms_part_events_smsId ON sms_part_events(smsId)")
+            }
+        }
+
         @Volatile
         private var INSTANCE: SmsDatabase? = null
         
@@ -26,7 +35,7 @@ abstract class SmsDatabase : RoomDatabase() {
                     SmsDatabase::class.java,
                     "sms_database"
                 )
-                .fallbackToDestructiveMigration()
+                .addMigrations(MIGRATION_1_2)
                 .build()
                 INSTANCE = instance
                 instance

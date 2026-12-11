@@ -356,7 +356,7 @@
               <line x1="22" y1="2" x2="11" y2="13"></line>
               <polygon points="22 2 15 22 11 13 2 9 22 2"></polygon>
             </svg>
-            Send SMS / OTP
+            Send SMS
           </span>
         </div>
 
@@ -367,12 +367,8 @@
           </div>
 
           <div class="form-group">
-            <label for="message">Message / OTP Content</label>
-            <textarea id="message" required placeholder="Your verification code is 123456">Your OTP is 492018. Valid for 10 minutes.</textarea>
-            <div class="otp-helpers">
-              <button type="button" class="btn btn-secondary" onclick="generateOtp()">Generate 6-Digit OTP</button>
-              <button type="button" class="btn btn-secondary" onclick="generate4DigitOtp()">4-Digit OTP</button>
-            </div>
+            <label for="message">Message</label>
+            <textarea id="message" required placeholder="Enter the message to send"</textarea>
           </div>
 
           <button type="submit" id="sendBtn" class="btn btn-primary">Send Message</button>
@@ -392,10 +388,10 @@
         <div class="form-group">
           <label>API Key</label>
           <div class="api-key-box">
-            <span id="apiKeyDisplay"></span>
+            <input id="apiKeyInput" type="password" autocomplete="off" placeholder="Paste API key from the Android app" aria-label="API key">
             <div class="key-actions">
               <button type="button" id="revealKeyBtn" class="btn btn-tertiary" onclick="toggleApiKey()">Reveal</button>
-              <button type="button" class="btn btn-secondary" onclick="copyApiKey()">Copy</button>
+              <button type="button" class="btn btn-secondary" onclick="connectGateway()">Connect</button>
             </div>
           </div>
         </div>
@@ -453,7 +449,7 @@
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
   <script>
-    const API_KEY = "{{API_KEY}}";
+    let API_KEY = ""; // Kept only in this tab memory, never embedded or stored.
     const BASE_URL = window.location.origin;
     let isKeyVisible = false;
     let activeSnippet = "curl";
@@ -461,17 +457,13 @@
     document.getElementById("endpointPreview").textContent = BASE_URL + "/api/send";
 
     function renderApiKey() {
-      const el = document.getElementById("apiKeyDisplay");
-      const btn = document.getElementById("revealKeyBtn");
-      if (isKeyVisible) {
-        el.textContent = API_KEY;
-        btn.textContent = "Hide";
-      } else {
-        el.textContent = API_KEY.length > 12
-          ? API_KEY.slice(0, 8) + "••••••••" + API_KEY.slice(-4)
-          : "••••••••••••";
-        btn.textContent = "Reveal";
-      }
+      document.getElementById("apiKeyInput").type = isKeyVisible ? "text" : "password";
+      document.getElementById("revealKeyBtn").textContent = isKeyVisible ? "Hide" : "Reveal";
+    }
+
+    function connectGateway() {
+      API_KEY = document.getElementById("apiKeyInput").value.trim();
+      fetchHistory();
     }
 
     function toggleApiKey() {
@@ -488,21 +480,6 @@
       setTimeout(() => { toast.className = "toast"; }, 3500);
     }
 
-    function copyApiKey() {
-      navigator.clipboard.writeText(API_KEY);
-      showToast("API key copied to clipboard");
-    }
-
-    function generateOtp() {
-      const code = Math.floor(100000 + Math.random() * 900000);
-      document.getElementById("message").value = "Your OTP is " + code + ". Valid for 10 minutes.";
-    }
-
-    function generate4DigitOtp() {
-      const code = Math.floor(1000 + Math.random() * 9000);
-      document.getElementById("message").value = "Your OTP is " + code + ". Valid for 5 minutes.";
-    }
-
     function getStatusBadge(status) {
       const s = (status || "PENDING").toUpperCase();
       if (s === "DELIVERED") return '<span class="badge badge-delivered">Delivered</span>';
@@ -513,9 +490,14 @@
 
     async function fetchHistory() {
       const tbody = document.getElementById("historyBody");
+      if (!API_KEY) {
+        tbody.innerHTML = '<tr><td colspan="5">Paste your API key and click Connect to load history.</td></tr>';
+        return;
+      }
       try {
-        const res = await fetch(BASE_URL + "/api/history?api_key=" + encodeURIComponent(API_KEY));
+        const res = await fetch(BASE_URL + "/api/history", {headers: {"X-API-Key": API_KEY}});
         const data = await res.json();
+        if (!res.ok || !data.success) throw new Error(data.error || "Request failed");
         if (data.success && data.data) {
           if (data.data.length === 0) {
             tbody.innerHTML = '<tr><td colspan="5" style="text-align:center; color:var(--text-muted); padding:24px;">No messages sent yet.</td></tr>';
@@ -535,7 +517,7 @@
           }).join("");
         }
       } catch (e) {
-        tbody.innerHTML = '<tr><td colspan="5" style="text-align:center; color:var(--danger); padding:16px;">Failed to load history</td></tr>';
+        tbody.innerHTML = '<tr><td colspan="5">' + escapeHtml(e.message) + '</td></tr>';
       }
     }
 
@@ -549,6 +531,7 @@
 
     document.getElementById("sendForm").addEventListener("submit", async (e) => {
       e.preventDefault();
+      if (!API_KEY) { showToast("Paste your API key and click Connect first", false); return; }
       const sendBtn = document.getElementById("sendBtn");
       const phone = document.getElementById("phoneNumber").value.trim();
       const msg = document.getElementById("message").value.trim();
@@ -614,9 +597,21 @@ console.log(await res.json());`
       document.getElementById("snippetCode").textContent = snippets[type];
     }
 
-    function copyCurrentSnippet() {
-      navigator.clipboard.writeText(snippets[activeSnippet]);
-      showToast("Code snippet copied to clipboard");
+    async function copyCurrentSnippet() {
+      try {
+        if (navigator.clipboard && window.isSecureContext) {
+          await navigator.clipboard.writeText(snippets[activeSnippet]);
+        } else {
+          const area = document.createElement("textarea");
+          area.value = snippets[activeSnippet];
+          document.body.appendChild(area);
+          area.select();
+          const copied = document.execCommand("copy");
+          area.remove();
+          if (!copied) throw new Error("Select and copy the snippet manually");
+        }
+        showToast("Code snippet copied to clipboard");
+      } catch (error) { showToast(error.message, false); }
     }
 
     renderApiKey();

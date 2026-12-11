@@ -5,14 +5,11 @@ import android.util.Log
 import com.google.gson.Gson
 import com.google.gson.JsonSyntaxException
 import com.multi.encription.sms.core.SmsManager
+import com.multi.encription.sms.core.RateLimitException
 import com.multi.encription.sms.database.SmsDatabase
 import com.multi.encription.sms.models.*
 import com.multi.encription.sms.utils.ConfigManager
 import fi.iki.elonen.NanoHTTPD
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import java.io.IOException
 
@@ -24,6 +21,7 @@ class SmsApiServer(
     private val gson = Gson()
     private val smsManager = SmsManager(context)
     private val authManager = AuthenticationManager(context)
+    private val authFailureRateLimiter = AuthFailureRateLimiter()
     private val configManager = ConfigManager(context)
     private val database = SmsDatabase.getDatabase(context)
     private val smsDao = database.smsDao()
@@ -39,32 +37,38 @@ class SmsApiServer(
             val method = session.method
             val headers = session.headers.mapKeys { it.key.lowercase() }
             
-            Log.d(TAG, "API Request: $method $uri")
+            Log.d(TAG, "API Request: $method ${uri.substringBefore('?')}")
             
             // Handle CORS preflight requests
             if (method == Method.OPTIONS) {
-                return createCorsResponse(newFixedLengthResponse(""))
+                return secureResponse(newFixedLengthResponse(""))
             }
             
             // Handle Web Application Dashboard
             if ((uri == "/" || uri == "/index.html" || uri == "/dashboard") && method == Method.GET) {
-                return newFixedLengthResponse(
+                return secureResponse(newFixedLengthResponse(
                     Response.Status.OK,
                     "text/html; charset=UTF-8",
-                    WebDashboard.getHtml(context, configManager.apiKey, configManager.serverPort)
-                )
+                    WebDashboard.getHtml(context, configManager.serverPort)
+                ))
             }
 
             // Authenticate request (except for info endpoint)
             if (uri != "/api/info") {
-                val authResult = authManager.authenticate(headers, session.parms)
+                val clientIp = session.remoteIpAddress ?: "unknown"
+                if (authFailureRateLimiter.isLimited(clientIp)) {
+                    return createErrorResponse(429, "AUTH_RATE_LIMITED", "Too many authentication failures")
+                }
+                val authResult = authManager.authenticate(headers)
                 if (!authResult.isAuthenticated) {
+                    val limited = authFailureRateLimiter.recordFailure(clientIp)
                     return createErrorResponse(
-                        if (authResult.rateLimited) 429 else 401,
-                        "AUTHENTICATION_FAILED",
-                        authResult.errorMessage ?: "Authentication failed"
+                        if (limited) 429 else 401,
+                        if (limited) "AUTH_RATE_LIMITED" else "AUTHENTICATION_FAILED",
+                        if (limited) "Too many authentication failures" else "Authentication failed"
                     )
                 }
+                authFailureRateLimiter.clear(clientIp)
             }
             
             // Route requests
@@ -81,7 +85,7 @@ class SmsApiServer(
             
         } catch (e: Exception) {
             Log.e(TAG, "Server error", e)
-            createErrorResponse(500, "INTERNAL_ERROR", "Internal server error: ${e.message}")
+            createErrorResponse(500, "INTERNAL_ERROR", "Internal server error")
         }
     }
     
@@ -93,7 +97,7 @@ class SmsApiServer(
     private fun handleSendSms(session: IHTTPSession): Response {
         return try {
             val body = getRequestBody(session)
-            val request = gson.fromJson(body, SmsRequest::class.java)
+            val request = RequestValidator.parseSms(body)
             
             // Validate request
             if (request.phoneNumber.isBlank()) {
@@ -108,8 +112,8 @@ class SmsApiServer(
                 val result = smsManager.sendSms(
                     phoneNumber = request.phoneNumber,
                     message = request.message,
-                    apiKey = extractApiKey(session),
-                    requestId = request.requestId
+                    requestId = request.requestId,
+                    sensitive = request.sensitive
                 )
                 
                 if (result.isSuccess) {
@@ -118,32 +122,36 @@ class SmsApiServer(
                         success = true,
                         message = "SMS queued for sending",
                         smsId = smsId,
-                        requestId = request.requestId,
+                        requestId = smsManager.getSmsById(smsId)?.requestId,
                         status = "PENDING"
                     )
                     createJsonResponse(response)
                 } else {
                     val error = result.exceptionOrNull()
                     createErrorResponse(
-                        400,
-                        "SMS_SEND_FAILED",
+                        if (error is RateLimitException) 429 else 400,
+                        if (error is RateLimitException) "RATE_LIMIT_EXCEEDED" else "SMS_SEND_FAILED",
                         error?.message ?: "Failed to send SMS"
                     )
                 }
             }
             
+        } catch (e: RequestBodyException) {
+            createErrorResponse(e.status, "INVALID_REQUEST", e.message ?: "Invalid body")
+        } catch (e: IllegalArgumentException) {
+            createErrorResponse(400, "INVALID_REQUEST", e.message ?: "Invalid request")
         } catch (e: JsonSyntaxException) {
             createErrorResponse(400, "INVALID_JSON", "Invalid JSON format")
         } catch (e: Exception) {
             Log.e(TAG, "Error sending SMS", e)
-            createErrorResponse(500, "INTERNAL_ERROR", "Failed to process request: ${e.message}")
+            createErrorResponse(500, "INTERNAL_ERROR", "Failed to process request")
         }
     }
     
     private fun handleSendBulkSms(session: IHTTPSession): Response {
         return try {
             val body = getRequestBody(session)
-            val request = gson.fromJson(body, BulkSmsRequest::class.java)
+            val request = BulkSmsRequest(RequestValidator.parseBulk(body))
             
             if (request.messages.isEmpty()) {
                 return createErrorResponse(400, "INVALID_REQUEST", "No messages provided")
@@ -153,6 +161,10 @@ class SmsApiServer(
                 return createErrorResponse(400, "INVALID_REQUEST", "Maximum 100 messages per bulk request")
             }
             
+            val smsParts = request.messages.sumOf { smsManager.estimateSmsParts(it.message) }
+            if (!smsManager.reserveQuota(smsParts)) {
+                return createErrorResponse(429, "RATE_LIMIT_EXCEEDED", "Bulk request exceeds the available SMS quota")
+            }
             val results = mutableListOf<SmsResponse>()
             var successCount = 0
             var failedCount = 0
@@ -174,8 +186,9 @@ class SmsApiServer(
                             val result = smsManager.sendSms(
                                 phoneNumber = smsRequest.phoneNumber,
                                 message = smsRequest.message,
-                                apiKey = extractApiKey(session),
-                                requestId = smsRequest.requestId
+                                requestId = smsRequest.requestId,
+                                quotaReserved = true,
+                                sensitive = smsRequest.sensitive
                             )
                             
                             if (result.isSuccess) {
@@ -185,7 +198,7 @@ class SmsApiServer(
                                         success = true,
                                         message = "SMS queued for sending",
                                         smsId = smsId,
-                                        requestId = smsRequest.requestId,
+                                        requestId = smsManager.getSmsById(smsId)?.requestId,
                                         status = "PENDING"
                                     )
                                 )
@@ -228,11 +241,15 @@ class SmsApiServer(
             
             createJsonResponse(bulkResponse)
             
+        } catch (e: RequestBodyException) {
+            createErrorResponse(e.status, "INVALID_REQUEST", e.message ?: "Invalid body")
+        } catch (e: IllegalArgumentException) {
+            createErrorResponse(400, "INVALID_REQUEST", e.message ?: "Invalid request")
         } catch (e: JsonSyntaxException) {
             createErrorResponse(400, "INVALID_JSON", "Invalid JSON format")
         } catch (e: Exception) {
             Log.e(TAG, "Error sending bulk SMS", e)
-            createErrorResponse(500, "INTERNAL_ERROR", "Failed to process bulk request: ${e.message}")
+            createErrorResponse(500, "INTERNAL_ERROR", "Failed to process bulk request")
         }
     }
     
@@ -284,9 +301,10 @@ class SmsApiServer(
     private fun handleGetHistory(session: IHTTPSession): Response {
         return try {
             val params = session.parms
-            val limit = params["limit"]?.toIntOrNull() ?: 50
-            val offset = params["offset"]?.toIntOrNull() ?: 0
-            val status = params["status"]
+            val limit = RequestValidator.pagination(params["limit"], 50, 1, 1000)
+            val offset = RequestValidator.pagination(params["offset"], 0, 0, Int.MAX_VALUE)
+            val status = params["status"]?.takeIf { it.isNotBlank() }?.uppercase(java.util.Locale.ROOT)
+            require(status == null || com.multi.encription.sms.database.SmsStatus.entries.any { it.name == status }) { "Invalid SMS status" }
             val phoneNumber = params["phone_number"]
 
             if (limit > 1000) {
@@ -294,19 +312,9 @@ class SmsApiServer(
             }
 
             runBlocking {
-                val smsList = smsDao.getAllSms().first()
-                var filteredList = smsList
-
-                // Apply filters
-                if (!status.isNullOrBlank()) {
-                    filteredList = filteredList.filter { it.status.name.equals(status, true) }
-                }
-                if (!phoneNumber.isNullOrBlank()) {
-                    filteredList = filteredList.filter { it.phoneNumber.contains(phoneNumber, true) }
-                }
-
-                // Apply pagination
-                val paginatedList = filteredList.drop(offset).take(limit)
+                val phoneFilter = phoneNumber?.takeIf { it.isNotBlank() }
+                val paginatedList = smsDao.getHistory(status, phoneFilter, limit, offset)
+                val totalCount = smsDao.countHistory(status, phoneFilter)
 
                 val history = paginatedList.map { sms ->
                     SmsStatusResponse(
@@ -326,13 +334,15 @@ class SmsApiServer(
                     mapOf(
                         "success" to true,
                         "data" to history,
-                        "total_count" to filteredList.size,
+                        "total_count" to totalCount,
                         "limit" to limit,
                         "offset" to offset
                     )
                 )
             }
 
+        } catch (e: IllegalArgumentException) {
+            createErrorResponse(400, "INVALID_REQUEST", e.message ?: "Invalid query")
         } catch (e: Exception) {
             Log.e(TAG, "Error getting SMS history", e)
             createErrorResponse(500, "INTERNAL_ERROR", "Failed to get history: ${e.message}")
@@ -343,22 +353,35 @@ class SmsApiServer(
         val config = mapOf(
             "server_port" to configManager.serverPort,
             "server_enabled" to configManager.isServerEnabled,
-            "rate_limit_enabled" to configManager.isRateLimitEnabled,
-            "rate_limit_per_minute" to configManager.rateLimitPerMinute,
-            "rate_limit_per_hour" to configManager.rateLimitPerHour,
+            "rate_limit_enabled" to true,
+            "rate_limit_per_minute" to configManager.rateLimitPerMinute.coerceIn(1, 60),
+            "rate_limit_per_hour" to configManager.rateLimitPerHour.coerceIn(1, 500),
             "notification_enabled" to configManager.isNotificationEnabled
         )
         return createJsonResponse(mapOf("success" to true, "config" to config))
     }
 
-    private fun getRequestBody(session: IHTTPSession): String {
-        val map = mutableMapOf<String, String>()
-        session.parseBody(map)
-        return map["postData"] ?: ""
-    }
+    private class RequestBodyException(val status: Int, message: String) : Exception(message)
 
-    private fun extractApiKey(session: IHTTPSession): String? {
-        return authManager.extractApiKey(session.headers, session.parms)
+    private fun getRequestBody(session: IHTTPSession): String {
+        if (session.headers["content-type"]?.substringBefore(';')?.trim()?.lowercase() != CONTENT_TYPE_JSON) {
+            throw RequestBodyException(415, "Content-Type must be application/json")
+        }
+        // NanoHTTPD does not decode chunked request bodies. Bound allocation before parsing.
+        if (session.headers.containsKey("transfer-encoding")) {
+            throw RequestBodyException(400, "Transfer-Encoding is unsupported; send Content-Length")
+        }
+        val size = session.headers["content-length"]?.toLongOrNull()
+            ?: throw RequestBodyException(411, "Content-Length is required")
+        if (size !in 1..262144) throw RequestBodyException(413, "Body must contain 1 to 262144 bytes")
+        val bytes = ByteArray(size.toInt())
+        var offset = 0
+        while (offset < bytes.size) {
+            val read = session.inputStream.read(bytes, offset, bytes.size - offset)
+            if (read <= 0) throw RequestBodyException(400, "Incomplete request body")
+            offset += read
+        }
+        return bytes.toString(Charsets.UTF_8)
     }
 
     private fun createJsonResponse(data: Any): Response {
@@ -371,6 +394,9 @@ class SmsApiServer(
             400 -> Response.Status.BAD_REQUEST
             401 -> Response.Status.UNAUTHORIZED
             404 -> Response.Status.NOT_FOUND
+            411 -> Response.Status.LENGTH_REQUIRED
+            413 -> Response.Status.PAYLOAD_TOO_LARGE
+            415 -> Response.Status.UNSUPPORTED_MEDIA_TYPE
             429 -> Response.Status.TOO_MANY_REQUESTS
             500 -> Response.Status.INTERNAL_ERROR
             else -> Response.Status.INTERNAL_ERROR
@@ -386,10 +412,18 @@ class SmsApiServer(
     }
 
     private fun createCorsResponse(response: Response): Response {
-        response.addHeader("Access-Control-Allow-Origin", "*")
-        response.addHeader("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
-        response.addHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, X-API-Key")
-        response.addHeader("Access-Control-Max-Age", "86400")
+        // The API is server-to-server and the dashboard is same-origin. Do not grant
+        // arbitrary websites permission to read authenticated gateway responses.
+        return secureResponse(response)
+    }
+
+    private fun secureResponse(response: Response): Response {
+        // A rejected request may leave an unread body; never reuse that connection.
+        response.closeConnection(true)
+        response.addHeader("Cache-Control", "no-store")
+        response.addHeader("X-Content-Type-Options", "nosniff")
+        response.addHeader("X-Frame-Options", "DENY")
+        response.addHeader("Referrer-Policy", "no-referrer")
         return response
     }
 

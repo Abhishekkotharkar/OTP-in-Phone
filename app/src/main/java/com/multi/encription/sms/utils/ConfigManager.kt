@@ -2,13 +2,15 @@ package com.multi.encription.sms.utils
 
 import android.content.Context
 import android.content.SharedPreferences
-import java.util.UUID
+import android.util.Base64
+import java.security.SecureRandom
 
 class ConfigManager(context: Context) {
     
     private val prefs: SharedPreferences = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
     
     companion object {
+        private val keyLock = Any()
         private const val PREFS_NAME = "sms_gateway_config"
         private const val KEY_API_KEY = "api_key"
         private const val KEY_SERVER_PORT = "server_port"
@@ -29,7 +31,9 @@ class ConfigManager(context: Context) {
     }
     
     var apiKey: String
-        get() = prefs.getString(KEY_API_KEY, null) ?: generateAndSaveApiKey()
+        get() = synchronized(keyLock) {
+            prefs.getString(KEY_API_KEY, null)?.takeIf { it.isNotBlank() } ?: generateAndSaveApiKey()
+        }
         set(value) = prefs.edit().putString(KEY_API_KEY, value).apply()
     
     var serverPort: Int
@@ -74,10 +78,11 @@ class ConfigManager(context: Context) {
 
     fun getApiBaseUrl(localIp: String): String {
         return if (useExternalDomain && externalDomain.isNotBlank()) {
-            if (externalDomain.startsWith("http")) {
-                externalDomain
-            } else {
-                "https://$externalDomain"
+            val configured = externalDomain.trim()
+            when {
+                configured.startsWith("https://", ignoreCase = true) -> configured
+                configured.startsWith("http://", ignoreCase = true) -> "https://${configured.substring(7)}"
+                else -> "https://$configured"
             }
         } else {
             "http://$localIp:$serverPort"
@@ -85,7 +90,9 @@ class ConfigManager(context: Context) {
     }
 
     private fun generateAndSaveApiKey(): String {
-        val newApiKey = "sms_" + UUID.randomUUID().toString().replace("-", "")
+        val bytes = ByteArray(32)
+        SecureRandom().nextBytes(bytes)
+        val newApiKey = "sms_" + Base64.encodeToString(bytes, Base64.URL_SAFE or Base64.NO_PADDING or Base64.NO_WRAP)
         apiKey = newApiKey
         return newApiKey
     }

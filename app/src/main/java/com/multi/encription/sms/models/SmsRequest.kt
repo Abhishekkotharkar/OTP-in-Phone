@@ -10,7 +10,10 @@ data class SmsRequest(
     val message: String,
     
     @SerializedName("request_id")
-    val requestId: String? = null
+    val requestId: String? = null,
+
+    @SerializedName("sensitive")
+    val sensitive: Boolean = false
 )
 
 data class BulkSmsRequest(

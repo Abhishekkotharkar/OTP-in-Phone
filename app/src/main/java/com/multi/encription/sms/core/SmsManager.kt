@@ -10,10 +10,14 @@ import android.util.Log
 import com.multi.encription.sms.database.SmsDatabase
 import com.multi.encription.sms.database.SmsEntity
 import com.multi.encription.sms.database.SmsStatus
-import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.launch
 import java.util.UUID
+import androidx.room.withTransaction
+import com.multi.encription.sms.database.SmsPartEvent
+import com.multi.encription.sms.api.RequestValidator
+import com.multi.encription.sms.api.SendRateLimiter
+import com.multi.encription.sms.utils.ConfigManager
+
+class RateLimitException : IllegalStateException("SMS rate limit exceeded")
 
 class SmsManager(private val context: Context) {
     
@@ -26,6 +30,8 @@ class SmsManager(private val context: Context) {
         const val SMS_DELIVERED_ACTION = "SMS_DELIVERED"
         const val EXTRA_SMS_ID = "sms_id"
         const val EXTRA_REQUEST_ID = "request_id"
+        const val EXTRA_PART_INDEX = "part_index"
+        private val rateLimiter = SendRateLimiter()
     }
 
     private fun getSmsManager(): AndroidSmsManager {
@@ -55,26 +61,25 @@ class SmsManager(private val context: Context) {
     suspend fun sendSms(
         phoneNumber: String,
         message: String,
-        apiKey: String? = null,
-        requestId: String? = null
+        requestId: String? = null,
+        quotaReserved: Boolean = false,
+        sensitive: Boolean = false
     ): Result<Long> {
         return try {
-            // Validate phone number
-            if (!isValidPhoneNumber(phoneNumber)) {
-                return Result.failure(IllegalArgumentException("Invalid phone number format: $phoneNumber"))
-            }
-            
-            // Validate message
-            if (message.isBlank()) {
-                return Result.failure(IllegalArgumentException("Message cannot be empty"))
-            }
-            
+            val normalizedPhone = RequestValidator.normalizePhone(phoneNumber)
+            RequestValidator.validateMessage(message)
+            val manager = getSmsManager()
+            val parts = manager.divideMessage(message)
+            require(parts.isNotEmpty()) { "Unable to split SMS message" }
+            if (!quotaReserved && !reserveQuota(parts.size)) return Result.failure(RateLimitException())
+
             // Create SMS entity
             val smsEntity = SmsEntity(
-                phoneNumber = phoneNumber,
-                message = message,
+                phoneNumber = normalizedPhone,
+                message = if (sensitive) "[Sensitive message hidden]" else message,
                 status = SmsStatus.PENDING,
-                apiKey = apiKey,
+                apiKey = null, // Never persist credentials alongside message history.
+                partCount = parts.size,
                 requestId = requestId ?: UUID.randomUUID().toString()
             )
             
@@ -82,9 +87,14 @@ class SmsManager(private val context: Context) {
             val smsId = smsDao.insertSms(smsEntity)
             
             // Send SMS
-            sendSmsInternal(smsId, phoneNumber, message)
+            try {
+                sendSmsInternal(manager, smsId, normalizedPhone, parts)
+            } catch (e: Exception) {
+                updateSmsStatus(smsId, SmsStatus.FAILED, e.message ?: "SMS dispatch failed")
+                return Result.failure(e)
+            }
             
-            Log.d(TAG, "SMS queued for sending: ID=$smsId, Phone=$phoneNumber")
+            Log.d(TAG, "SMS queued for sending: ID=$smsId")
             Result.success(smsId)
             
         } catch (e: Exception) {
@@ -93,80 +103,58 @@ class SmsManager(private val context: Context) {
         }
     }
     
-    private fun sendSmsInternal(smsId: Long, phoneNumber: String, message: String) {
-        try {
-            val manager = getSmsManager()
-            val sentIntent = createSentIntent(smsId)
-            val deliveredIntent = createDeliveredIntent(smsId)
-            
-            // Split message if it's too long
-            val parts = manager.divideMessage(message)
-            
-            if (parts.size <= 1) {
-                // Single part message
-                manager.sendTextMessage(
-                    phoneNumber,
-                    null,
-                    message,
-                    sentIntent,
-                    deliveredIntent
-                )
-            } else {
-                // Multi-part message
-                val sentIntents = arrayListOf<PendingIntent>()
-                val deliveredIntents = arrayListOf<PendingIntent>()
-                
-                repeat(parts.size) {
-                    sentIntents.add(sentIntent)
-                    deliveredIntents.add(deliveredIntent)
-                }
-                
-                manager.sendMultipartTextMessage(
-                    phoneNumber,
-                    null,
-                    parts,
-                    sentIntents,
-                    deliveredIntents
-                )
-            }
-            
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to send SMS internally", e)
-            // Update status to failed
-            CoroutineScope(Dispatchers.IO).launch {
-                updateSmsStatus(smsId, SmsStatus.FAILED, e.message)
-            }
+    fun reserveQuota(count: Int): Boolean {
+        val config = ConfigManager(context)
+        // Keep a hard ceiling even if a local preference is changed. The phone's
+        // carrier plan is a finite resource and API traffic must always be bounded.
+        val perMinute = config.rateLimitPerMinute.coerceIn(1, 60)
+        val perHour = config.rateLimitPerHour.coerceIn(1, 500)
+        return rateLimiter.reserve(count, perMinute, perHour)
+    }
+
+    fun estimateSmsParts(message: String): Int = getSmsManager().divideMessage(message).size.coerceAtLeast(1)
+
+    private fun sendSmsInternal(manager: AndroidSmsManager, smsId: Long, phone: String, parts: ArrayList<String>) {
+        check(com.multi.encription.sms.utils.PermissionHelper.hasSmsPermissions(context)) { "SMS permission is required" }
+        val sent = ArrayList(parts.indices.map { createStatusIntent(smsId, it, SMS_SENT_ACTION) })
+        val delivered = ArrayList(parts.indices.map { createStatusIntent(smsId, it, SMS_DELIVERED_ACTION) })
+        if (parts.size == 1) {
+            manager.sendTextMessage(phone, null, parts[0], sent[0], delivered[0])
+        } else {
+            manager.sendMultipartTextMessage(phone, null, parts, sent, delivered)
         }
     }
-    
-    private fun createSentIntent(smsId: Long): PendingIntent {
-        val intent = Intent(SMS_SENT_ACTION).apply {
-            setPackage(context.packageName)
+
+    private fun createStatusIntent(smsId: Long, part: Int, actionName: String): PendingIntent {
+        val intent = Intent(context, SmsStatusReceiver::class.java).apply {
+            action = actionName
+            data = android.net.Uri.parse("sms-gateway://status/$smsId/$part/$actionName")
             putExtra(EXTRA_SMS_ID, smsId)
+            putExtra(EXTRA_PART_INDEX, part)
         }
-        return PendingIntent.getBroadcast(
-            context,
-            smsId.toInt(),
-            intent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
+        return PendingIntent.getBroadcast(context, 0, intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
     }
-    
-    private fun createDeliveredIntent(smsId: Long): PendingIntent {
-        val intent = Intent(SMS_DELIVERED_ACTION).apply {
-            setPackage(context.packageName)
-            putExtra(EXTRA_SMS_ID, smsId)
+
+    suspend fun recordPartResult(smsId: Long, part: Int, kind: String, succeeded: Boolean, error: String?) {
+        database.withTransaction {
+            val sms = smsDao.getSmsById(smsId) ?: return@withTransaction
+            if (part !in 0 until sms.partCount) return@withTransaction
+            smsDao.insertPartEvent(SmsPartEvent(smsId, part, kind, succeeded))
+            val events = smsDao.getPartEvents(smsId)
+            val status = SmsStatusPolicy.aggregate(sms.status, sms.partCount,
+                events.count { it.kind == SMS_SENT_ACTION && it.succeeded },
+                events.count { it.kind == SMS_DELIVERED_ACTION && it.succeeded },
+                events.any { !it.succeeded })
+            smsDao.updateSms(sms.copy(status = status,
+                errorMessage = if (status == SmsStatus.FAILED) sms.errorMessage ?: error ?: "SMS failed" else null,
+                deliveryTimestamp = if (status == SmsStatus.DELIVERED) sms.deliveryTimestamp ?: System.currentTimeMillis() else sms.deliveryTimestamp))
         }
-        return PendingIntent.getBroadcast(
-            context,
-            (smsId.toInt() + 100000), // Offset to avoid conflicts
-            intent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
     }
-    
+
     suspend fun updateSmsStatus(smsId: Long, status: SmsStatus, errorMessage: String? = null) {
         try {
+            database.withTransaction {
             val sms = smsDao.getSmsById(smsId)
             if (sms != null) {
                 val updatedSms = sms.copy(
@@ -176,6 +164,7 @@ class SmsManager(private val context: Context) {
                 )
                 smsDao.updateSms(updatedSms)
                 Log.d(TAG, "Updated SMS status: ID=$smsId, Status=$status")
+            }
             }
         } catch (e: Exception) {
             Log.e(TAG, "Failed to update SMS status", e)
@@ -190,8 +179,4 @@ class SmsManager(private val context: Context) {
         return smsDao.getSmsByRequestId(requestId)
     }
     
-    private fun isValidPhoneNumber(phoneNumber: String): Boolean {
-        val cleanNumber = phoneNumber.replace(Regex("[^+\\d]"), "")
-        return cleanNumber.length in 7..16
-    }
 }

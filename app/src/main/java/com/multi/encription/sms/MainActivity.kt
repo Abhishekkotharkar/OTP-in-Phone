@@ -216,6 +216,7 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        SmsGatewayService.running.observe(this) { updateServerStatus() }
         serverToggle.isChecked = configManager.isServerEnabled
         serverToggle.setOnCheckedChangeListener { _, isChecked ->
             if (isChecked && !PermissionHelper.hasSmsPermissions(this)) {
@@ -226,7 +227,7 @@ class MainActivity : AppCompatActivity() {
             configManager.isServerEnabled = isChecked
             if (isChecked) {
                 SmsGatewayService.startService(this)
-                showFeedback("API server started on port ${configManager.serverPort}")
+                showFeedback("Starting API server on port ${configManager.serverPort}")
             } else {
                 SmsGatewayService.stopService(this)
                 showFeedback("API server stopped")
@@ -370,15 +371,11 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
-        if (PermissionHelper.hasSmsPermissions(this)) {
-            if (!configManager.isServerEnabled) {
-                configManager.isServerEnabled = true
-                serverToggle.isChecked = true
-                SmsGatewayService.startService(this)
-            }
-            updateServerStatus()
-            updateApiUrls()
+        if (configManager.isServerEnabled && PermissionHelper.hasSmsPermissions(this)) {
+            SmsGatewayService.startService(this)
         }
+        updateServerStatus()
+        updateApiUrls()
     }
 
     override fun onRequestPermissionsResult(
@@ -388,11 +385,9 @@ class MainActivity : AppCompatActivity() {
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode == PermissionHelper.ALL_PERMISSIONS_REQUEST_CODE) {
-            if (grantResults.isNotEmpty() && grantResults.all { it == PackageManager.PERMISSION_GRANTED }) {
+            if (PermissionHelper.hasSmsPermissions(this)) {
                 showFeedback("Gateway permissions granted")
-                serverToggle.isChecked = true
-                configManager.isServerEnabled = true
-                SmsGatewayService.startService(this)
+                if (configManager.isServerEnabled) SmsGatewayService.startService(this)
                 updateServerStatus()
                 updateApiUrls()
             } else {
@@ -402,7 +397,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun updateServerStatus() {
-        val isRunning = configManager.isServerEnabled
+        val isRunning = SmsGatewayService.running.value == true
         val port = configManager.serverPort
         if (isRunning) {
             val green = ContextCompat.getColor(this, R.color.accent_success)
@@ -685,7 +680,6 @@ class MainActivity : AppCompatActivity() {
                 updateApiUrls()
 
                 if (configManager.isServerEnabled) {
-                    SmsGatewayService.stopService(this)
                     SmsGatewayService.startService(this)
                 }
 
@@ -798,7 +792,7 @@ class MainActivity : AppCompatActivity() {
 
             lifecycleScope.launch {
                 try {
-                    val result = smsManager.sendSms(phone, message, configManager.apiKey, "test-${System.currentTimeMillis()}")
+                    val result = smsManager.sendSms(phone, message, "test-${System.currentTimeMillis()}")
                     if (result.isSuccess) {
                         val smsId = result.getOrThrow()
                         resultIcon.setImageResource(R.drawable.ic_check_circle)

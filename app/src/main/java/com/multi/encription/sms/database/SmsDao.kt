@@ -6,6 +6,11 @@ import kotlinx.coroutines.flow.Flow
 
 @Dao
 interface SmsDao {
+    @Query("SELECT * FROM sms_history WHERE (:status IS NULL OR status = :status) AND (:phone IS NULL OR instr(phoneNumber, :phone) > 0) ORDER BY timestamp DESC, id DESC LIMIT :limit OFFSET :offset")
+    suspend fun getHistory(status: String?, phone: String?, limit: Int, offset: Int): List<SmsEntity>
+
+    @Query("SELECT COUNT(*) FROM sms_history WHERE (:status IS NULL OR status = :status) AND (:phone IS NULL OR instr(phoneNumber, :phone) > 0)")
+    suspend fun countHistory(status: String?, phone: String?): Int
     
     @Query("SELECT * FROM sms_history ORDER BY timestamp DESC")
     fun getAllSms(): Flow<List<SmsEntity>>
@@ -31,6 +36,12 @@ interface SmsDao {
     @Query("SELECT * FROM sms_history WHERE timestamp BETWEEN :startTime AND :endTime ORDER BY timestamp DESC")
     fun getSmsByTimeRange(startTime: Long, endTime: Long): Flow<List<SmsEntity>>
     
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertPartEvent(event: SmsPartEvent): Long
+
+    @Query("SELECT * FROM sms_part_events WHERE smsId = :smsId")
+    suspend fun getPartEvents(smsId: Long): List<SmsPartEvent>
+
     @Insert
     suspend fun insertSms(sms: SmsEntity): Long
     
@@ -47,7 +58,7 @@ interface SmsDao {
     suspend fun deleteAllSms()
     
     @Query("DELETE FROM sms_history WHERE timestamp < :timestamp")
-    suspend fun deleteOldSms(timestamp: Long)
+    suspend fun deleteOldSms(timestamp: Long): Int
     
     @Query("SELECT COUNT(*) FROM sms_history")
     suspend fun getSmsCount(): Int

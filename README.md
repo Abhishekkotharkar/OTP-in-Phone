@@ -83,7 +83,11 @@ http://<your-phone-ip>:8080/
 *(Example: `http://192.168.1.38:8080/`)*
 
 ### Dashboard Capabilities
-- **Quick OTP Generator**: Generate 4-digit or 6-digit random codes with 1 click.
+- **Manual SMS Dispatch**: Send a message for setup and diagnostics. For login OTPs, generate and verify codes in your application backend, then use this app only to deliver the SMS.
+- **Backend integration guide**: See [BACKEND_OTP_INTEGRATION.md](BACKEND_OTP_INTEGRATION.md).
+
+### Run the included OTP backend
+The optional Python service generates OTPs, stores keyed digests in PostgreSQL (or SQLite for local development), applies expiry, attempt and rate limits, and asks the Android gateway to deliver the code. See [BACKEND_OTP_INTEGRATION.md](BACKEND_OTP_INTEGRATION.md) for setup, secrets and API calls. The Android app alone does not connect to a production database. Review [SECURITY.md](SECURITY.md) before a public deployment.
 - **Instant Message Dispatch**: Send SMS directly from your browser.
 - **Live Status Feed**: Automatically refreshes every 5 seconds to show delivery statuses (`PENDING`, `SENT`, `DELIVERED`, `FAILED`).
 - **Code Snippets**: Copy-paste ready cURL, Python, and JavaScript snippets with your active IP and API key pre-filled.
@@ -98,12 +102,13 @@ All requests accept and return JSON. The default port is `8080`.
 Authenticate requests using any of the following methods:
 - **HTTP Header**: `X-API-Key: your_api_key_here`
 - **Bearer Token**: `Authorization: Bearer your_api_key_here`
-- **Query Parameter**: `?api_key=your_api_key_here`
+
+API keys in URL query parameters are rejected because URLs can appear in browser history and server logs. Use HTTPS for remote access; do not expose the phone's port directly to the public internet.
 
 ---
 
 ### 1. Send SMS / OTP
-Send a single SMS message or OTP to a recipient.
+Send a message to a recipient. Your backend must generate, store and verify OTP codes; this gateway only delivers the message.
 
 - **Method**: `POST`
 - **Endpoint**: `/api/send`
@@ -113,7 +118,7 @@ Send a single SMS message or OTP to a recipient.
 ```json
 {
   "phone_number": "+918114963709",
-  "message": "Your verification code is 492018. Valid for 10 minutes."
+  "message": "Your verification code is 492018."
 }
 ```
 
@@ -143,7 +148,7 @@ Check whether a message was sent or successfully delivered to the recipient's ha
   "success": true,
   "sms_id": 2,
   "phone_number": "+918114963709",
-  "message": "Your verification code is 492018. Valid for 10 minutes.",
+  "message": "Your verification code is 492018.",
   "status": "DELIVERED",
   "timestamp": 1795635854126,
   "delivery_timestamp": 1795635856659,

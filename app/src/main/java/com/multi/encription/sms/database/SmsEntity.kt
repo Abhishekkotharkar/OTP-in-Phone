@@ -1,6 +1,7 @@
 package com.multi.encription.sms.database
 
 import androidx.room.Entity
+import androidx.room.ColumnInfo
 import androidx.room.PrimaryKey
 import java.util.Date
 
@@ -8,6 +9,8 @@ import java.util.Date
 data class SmsEntity(
     @PrimaryKey(autoGenerate = true)
     val id: Long = 0,
+    @ColumnInfo(defaultValue = "1")
+    val partCount: Int = 1,
     val phoneNumber: String,
     val message: String,
     val timestamp: Long = System.currentTimeMillis(),
