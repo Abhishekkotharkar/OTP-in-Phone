@@ -260,17 +260,11 @@ echo $response;
 
 ---
 
-## 🌐 Global Internet Access (Reverse Proxy)
+## 🌐 Remote Access (Private Networks Only)
 
-To access your phone gateway from outside your local Wi-Fi:
-1. **Cloudflare Tunnel (Recommended & Free)**:
-   Install `cloudflared` on your PC or local server connected to the same Wi-Fi:
-   ```bash
-   cloudflared tunnel --url http://192.168.1.38:8080
-   ```
-2. **Nginx Reverse Proxy / VPS**:
-   Forward requests from your public domain (`sms.yourdomain.com`) directly to your phone via WireGuard or local port forwarding.
-3. In the mobile app, tap **"Setup External Domain"** to set your public URL.
+Do not expose the Android gateway's port `8080` directly to the public internet or create an unauthenticated quick tunnel to it. That endpoint can send SMS, so an exposed or leaked API key could create unexpected messages and carrier charges.
+
+For remote OTP delivery, keep the phone gateway private and connect only the trusted OTP backend to it over a private VPN or authenticated tunnel. If you put a public HTTPS endpoint in front of a service, add access controls and rate limits at that edge; keep database credentials and the OTP backend key on trusted servers. See [SECURITY.md](SECURITY.md) and [BACKEND_OTP_INTEGRATION.md](BACKEND_OTP_INTEGRATION.md) before deployment.
 
 ---
 

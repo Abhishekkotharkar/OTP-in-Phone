@@ -1,5 +1,6 @@
 import hashlib
 import hmac
+import http.client
 import ipaddress
 import json
 import os
@@ -8,8 +9,7 @@ import secrets
 import sqlite3
 import threading
 import time
-import urllib.error
-import urllib.request
+import ssl
 import uuid
 from urllib.parse import parse_qs, urlsplit
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -134,6 +134,8 @@ def connect_db():
         sms_id BIGINT
     )""")
             db.execute("CREATE INDEX IF NOT EXISTS idx_otp_subject ON otp_challenges(user_id, phone, created_at)")
+            db.execute("CREATE INDEX IF NOT EXISTS idx_otp_phone_time ON otp_challenges(phone, created_at)")
+            db.execute("CREATE INDEX IF NOT EXISTS idx_otp_ip_time ON otp_challenges(requester_ip, created_at)")
             db.execute("""CREATE TABLE IF NOT EXISTS otp_verification_attempts (
         id TEXT PRIMARY KEY,
         user_id TEXT NOT NULL,
@@ -162,6 +164,26 @@ def begin_transaction(db):
     db.execute("BEGIN" if db.postgres else "BEGIN IMMEDIATE")
 
 
+def lock_rate_limit_keys(db, phone, requester_ip):
+    if not db.postgres:
+        return
+    for key in sorted((f"phone:{phone}", f"ip:{requester_ip}")):
+        db.execute("SELECT pg_advisory_xact_lock(hashtext(?))", (key,))
+
+
+def parse_gateway_url(value):
+    try:
+        parsed = urlsplit(value)
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("SMS gateway URL is invalid") from exc
+    if (parsed.scheme not in ("http", "https") or not parsed.hostname
+            or parsed.username or parsed.password or parsed.path not in ("", "/")
+            or parsed.query or parsed.fragment):
+        raise ValueError("SMS gateway URL must be a plain HTTP or HTTPS base URL")
+    return parsed, port
+
+
 def normalize_phone(value):
     if not isinstance(value, str) or not re.fullmatch(r"\+[1-9][0-9]{6,14}", value):
         raise ValueError("phone_number must be in E.164 format, e.g. +14155550123")
@@ -174,16 +196,30 @@ def challenge_digest(challenge_id, user_id, phone, code):
 
 
 def send_sms(phone, message):
+    parsed, port = parse_gateway_url(GATEWAY_URL)
     payload = json.dumps({"phone_number": phone, "message": message, "sensitive": True}).encode()
-    req = urllib.request.Request(
-        GATEWAY_URL + "/api/send", data=payload, method="POST",
-        headers={"Content-Type": "application/json", "X-API-Key": GATEWAY_API_KEY},
-    )
+    connection = None
     try:
-        with urllib.request.urlopen(req, timeout=10) as response:
-            result = json.loads(response.read(65536))
-    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+        if parsed.scheme == "https":
+            connection = http.client.HTTPSConnection(parsed.hostname, port, timeout=10,
+                                                       context=ssl.create_default_context())
+        else:
+            connection = http.client.HTTPConnection(parsed.hostname, port, timeout=10)
+        connection.request("POST", "/api/send", body=payload, headers={
+            "Content-Type": "application/json", "X-API-Key": GATEWAY_API_KEY,
+        })
+        response = connection.getresponse()
+        if not 200 <= response.status < 300:
+            raise RuntimeError("SMS gateway rejected the message")
+        response_body = response.read(65537)
+        if len(response_body) > 65536:
+            raise RuntimeError("SMS gateway response was too large")
+        result = json.loads(response_body)
+    except (OSError, http.client.HTTPException, TimeoutError, json.JSONDecodeError) as exc:
         raise RuntimeError("SMS gateway is unavailable") from exc
+    finally:
+        if connection is not None:
+            connection.close()
     if not result.get("success") or not isinstance(result.get("sms_id"), int):
         raise RuntimeError("SMS gateway rejected the message")
     return result["sms_id"]
@@ -201,8 +237,12 @@ def request_otp(user_id, phone, requester_ip, deliver=send_sms, now=None):
     db = connect_db()
     try:
         begin_transaction(db)
+        lock_rate_limit_keys(db, phone, requester_ip)
         db.execute("UPDATE otp_challenges SET state='expired' WHERE state IN ('pending','active') AND expires_at <= ?", (now,))
         db.execute("DELETE FROM otp_verification_attempts WHERE created_at <= ?", (now - RATE_WINDOW_SECONDS,))
+        retention_seconds = max(RATE_WINDOW_SECONDS, OTP_TTL_SECONDS) + RATE_WINDOW_SECONDS
+        db.execute("DELETE FROM otp_challenges WHERE state IN ('expired','used','locked','failed','superseded') AND created_at <= ?",
+                   (now - retention_seconds,))
         phone_count = db.execute("SELECT COUNT(*) AS count FROM otp_challenges WHERE phone=? AND created_at>?", (phone, now-RATE_WINDOW_SECONDS)).fetchone()["count"]
         ip_count = db.execute("SELECT COUNT(*) AS count FROM otp_challenges WHERE requester_ip=? AND created_at>?", (requester_ip, now-RATE_WINDOW_SECONDS)).fetchone()["count"]
         if phone_count >= MAX_PER_PHONE_WINDOW or ip_count >= MAX_PER_IP_WINDOW:
@@ -243,6 +283,8 @@ def verify_otp(user_id, phone, code, now=None, requester_ip="unknown"):
     db = connect_db()
     try:
         begin_transaction(db)
+        lock_rate_limit_keys(db, phone, requester_ip)
+        db.execute("DELETE FROM otp_verification_attempts WHERE created_at <= ?", (now - RATE_WINDOW_SECONDS,))
         db.execute("INSERT INTO otp_verification_attempts(id,user_id,phone,requester_ip,created_at) VALUES(?,?,?,?,?)",
                    (str(uuid.uuid4()), user_id, phone, requester_ip, now))
         phone_attempts = db.execute(
@@ -256,9 +298,12 @@ def verify_otp(user_id, phone, code, now=None, requester_ip="unknown"):
         if phone_attempts > MAX_VERIFY_PER_PHONE_WINDOW or ip_attempts > MAX_VERIFY_PER_IP_WINDOW:
             db.execute("COMMIT")
             raise PermissionError("OTP verification limit reached; try again later")
-        lock_clause = " FOR UPDATE" if db.postgres else ""
-        row = db.execute("SELECT * FROM otp_challenges WHERE user_id=? AND phone=? AND state='active' ORDER BY created_at DESC LIMIT 1" + lock_clause,
-                         (user_id,phone)).fetchone()
+        if db.postgres:
+            row = db.execute("SELECT * FROM otp_challenges WHERE user_id=? AND phone=? AND state='active' ORDER BY created_at DESC LIMIT 1 FOR UPDATE",
+                             (user_id,phone)).fetchone()
+        else:
+            row = db.execute("SELECT * FROM otp_challenges WHERE user_id=? AND phone=? AND state='active' ORDER BY created_at DESC LIMIT 1",
+                             (user_id,phone)).fetchone()
         if row is None or row["expires_at"] <= now:
             if row is not None:
                 db.execute("UPDATE otp_challenges SET state='expired' WHERE id=?", (row["id"],))
@@ -375,6 +420,10 @@ def main():
         raise SystemExit("All OTP and authentication rate limits must be greater than zero")
     if RATE_WINDOW_SECONDS < 60:
         raise SystemExit("OTP_RATE_WINDOW_SECONDS must be at least 60 seconds")
+    try:
+        parse_gateway_url(GATEWAY_URL)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
     database_url = os.environ.get("DATABASE_URL", "")
     if database_url:
         parsed_url = urlsplit(database_url)

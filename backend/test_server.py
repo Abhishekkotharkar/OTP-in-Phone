@@ -126,5 +126,22 @@ class OtpBackendTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.request(phone="14155550123")
 
+    def test_gateway_url_allows_http_or_https_base_only(self):
+        parsed, port = server.parse_gateway_url("https://gateway.example:8443")
+        self.assertEqual("https", parsed.scheme)
+        self.assertEqual(8443, port)
+        parsed, port = server.parse_gateway_url("http://192.168.1.38:8080/")
+        self.assertEqual("192.168.1.38", parsed.hostname)
+        self.assertEqual(8080, port)
+        for value in (
+            "file:///etc/passwd",
+            "ftp://gateway.example",
+            "http://user:pass@gateway.example",
+            "http://gateway.example/path",
+            "http://gateway.example/?api_key=secret",
+        ):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                server.parse_gateway_url(value)
+
 if __name__ == "__main__":
     unittest.main()
